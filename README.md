@@ -51,9 +51,60 @@ insurance-risk-analytics/
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# Put the raw file in data/raw/ (or leave it at the repo root — the loader checks both)
+# Pull the tracked data from the DVC remote into data/raw and data/processed
+dvc pull
+
 jupyter lab notebooks/01_eda.ipynb
 ```
+
+## Data pipeline (DVC)
+
+The raw and cleaned datasets are versioned with [DVC](https://dvc.org) and stored
+in a **local remote** at `~/dvc-storage/insurance-risk-analytics` — only the small
+`.dvc` pointer files are committed to Git.
+
+### Layout
+
+| Path                                            | Tracked by | Notes                         |
+|-------------------------------------------------|-----------:|-------------------------------|
+| `data/raw/MachineLearningRating_v3.txt`         | DVC        | v1 — original pipe-delimited file (~530 MB) |
+| `data/processed/insurance_clean.parquet`        | DVC        | v2 — output of `src/clean_data.py` (~15 MB) |
+| `data/raw/MachineLearningRating_v3.txt.dvc`     | Git        | Hash + size pointer           |
+| `data/processed/insurance_clean.parquet.dvc`    | Git        | Hash + size pointer           |
+| `.dvc/config`                                   | Git        | Declares the `localstorage` remote |
+
+### Reproducing the pipeline from scratch
+
+```bash
+# 1. Clone and install
+git clone <repo-url> && cd insurance-risk-analytics
+pip install -r requirements.txt
+
+# 2. Point DVC at your local remote (path is in .dvc/config; create the directory
+#    or change the URL if you want it somewhere else)
+mkdir -p ~/dvc-storage/insurance-risk-analytics
+
+# 3. Pull the tracked data
+dvc pull                              # fetches data/raw + data/processed
+
+# 4. Reproduce the cleaning step from the raw file
+python -m src.clean_data \
+    --input  data/raw/MachineLearningRating_v3.txt \
+    --output data/processed/insurance_clean.parquet
+```
+
+### Updating a tracked dataset
+
+```bash
+# After editing the underlying file
+dvc add data/processed/insurance_clean.parquet
+git add data/processed/insurance_clean.parquet.dvc
+git commit -m "data: cleaned dataset v3 — drop duplicate UnderwrittenCoverIDs"
+dvc push
+```
+
+`dvc add` rewrites the `.dvc` pointer with the new hash; committing it together
+with the related code change keeps data and analysis tightly versioned.
 
 ## Branching & workflow
 

@@ -63,17 +63,18 @@ data/processed/*
 !data/raw/.gitkeep
 !data/interim/.gitkeep
 !data/processed/.gitkeep
+# Keep DVC metafiles tracked by Git
+!data/raw/*.dvc
+!data/interim/*.dvc
+!data/processed/*.dvc
 *.csv
-*.txt
 !requirements.txt
-!**/README.txt
 *.parquet
 *.feather
 *.xlsx
 *.h5
 
-# DVC
-/data/**/*.dvc
+# DVC internals
 .dvc/cache
 .dvc/tmp
 .dvc/plots
