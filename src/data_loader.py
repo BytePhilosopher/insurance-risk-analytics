@@ -35,12 +35,17 @@ NUMERIC_COLS: tuple[str, ...] = (
     "kilowatts",
     "NumberOfDoors",
     "CustomValueEstimate",
-    "CapitalOutstanding",
     "NumberOfVehiclesInFleet",
     "SumInsured",
     "CalculatedPremiumPerTerm",
     "TotalPremium",
     "TotalClaims",
+)
+
+# Columns where decimals are encoded with ',' instead of '.'. Read as string, fix
+# the separator, then cast to float in load_data.
+COMMA_DECIMAL_COLS: tuple[str, ...] = (
+    "CapitalOutstanding",
 )
 
 CATEGORICAL_COLS: tuple[str, ...] = (
@@ -117,6 +122,9 @@ def load_data(
     dtypes = {col: "string" for col in CATEGORICAL_COLS}
     for col in NUMERIC_COLS:
         dtypes[col] = "float64"
+    # Comma-decimal columns are read as strings and converted below.
+    for col in COMMA_DECIMAL_COLS:
+        dtypes[col] = "string"
 
     df = pd.read_csv(
         file_path,
@@ -127,6 +135,12 @@ def load_data(
         nrows=nrows,
         usecols=list(usecols) if usecols is not None else None,
     )
+
+    for col in COMMA_DECIMAL_COLS:
+        if col in df.columns:
+            df[col] = (
+                df[col].str.replace(",", ".", regex=False).astype("float64")
+            )
 
     if "VehicleIntroDate" in df.columns:
         # Format like "6/2002" — month/year. Errors='coerce' for sparse junk.
