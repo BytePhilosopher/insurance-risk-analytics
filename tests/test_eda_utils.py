@@ -6,7 +6,14 @@ import pandas as pd
 import pytest
 
 from src import data_loader, eda_utils
-from src.hypothesis_tests import claim_frequency_test, claim_severity_test
+from src.hypothesis_tests import (
+    build_results_table,
+    chi_squared_test,
+    claim_frequency_test,
+    claim_severity_test,
+    equivalence_check,
+    margin_test,
+)
 
 
 @pytest.fixture
@@ -60,3 +67,35 @@ def test_claim_severity_test_smoke(toy_df: pd.DataFrame) -> None:
     # without error (may return NaN p-value, which is acceptable for a smoke test).
     result = claim_severity_test(df, "Province", "Gauteng", "Western Cape")
     assert result.name == "claim_severity"
+
+
+def test_margin_test_smoke(toy_df: pd.DataFrame) -> None:
+    df = data_loader.add_derived_columns(toy_df)
+    result = margin_test(df, "Province", "Gauteng", "Western Cape")
+    assert result.name == "margin"
+    assert result.n_a > 0 and result.n_b > 0
+    assert result.test == "Welch t-test"
+
+
+def test_chi_squared_test_smoke(toy_df: pd.DataFrame) -> None:
+    df = data_loader.add_derived_columns(toy_df)
+    result = chi_squared_test(df, "Province")
+    assert result.test == "Pearson chi-squared"
+    # 0 <= p <= 1 unless degenerate
+    assert (pd.isna(result.pvalue) or 0 <= result.pvalue <= 1)
+
+
+def test_equivalence_check_returns_frame(toy_df: pd.DataFrame) -> None:
+    df = data_loader.add_derived_columns(toy_df)
+    out = equivalence_check(df, "Province", "Gauteng", "Western Cape", ["Gender", "TotalPremium"])
+    assert {"covariate", "test", "pvalue", "balanced"}.issubset(out.columns)
+
+
+def test_build_results_table_columns(toy_df: pd.DataFrame) -> None:
+    df = data_loader.add_derived_columns(toy_df)
+    table = build_results_table([
+        claim_frequency_test(df, "Province", "Gauteng", "Western Cape"),
+        margin_test(df, "Province", "Gauteng", "Western Cape"),
+    ])
+    assert {"name", "pvalue", "decision"}.issubset(table.columns)
+    assert table["decision"].isin({"Reject H0", "Fail to reject H0"}).all()
