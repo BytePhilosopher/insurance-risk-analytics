@@ -2,7 +2,7 @@
 
 **Author:** Yostina Abera
 **Email:** bet30539@gmail.com
-**Branches covered:** `task-2`, `task-3`
+**Branches covered:** `task-2`, `task-3`, `task-4`
 **Date:** 2026-05-26
 
 ---
@@ -439,5 +439,169 @@ that *missingness* pattern, not gender itself, carries the signal.
   `build_results_table`.
 * [`notebooks/02_hypothesis_testing.ipynb`](../notebooks/02_hypothesis_testing.ipynb) — runs each test end-to-end.
 * [`tests/test_eda_utils.py`](../tests/test_eda_utils.py) — 9 unit tests covering every public helper.
+
+---
+
+## 6. Task 4 — Statistical Modelling & Risk-Based Pricing
+
+### 6.1 Modelling goals
+
+Two complementary models form the pricing engine:
+
+1. **Claim-severity regression.** Subset the data to `HasClaim == 1` and
+   predict `TotalClaims`. This estimates the expected ticket size of a
+   claim, given that one happens.
+2. **Claim-probability classification.** On the full book, predict
+   `HasClaim`. This estimates how likely *any* claim is in a given
+   policy-month.
+
+The two models combine into a recommended premium:
+
+> **Premium = P(claim) × E[severity | claim] × (1 + expense loading + profit margin)**
+
+with the loadings configurable (defaults: 15 % expenses, 10 % profit).
+
+### 6.2 Data preparation
+
+* **Cleaning.** Already handled in [`src/clean_data.py`](../src/clean_data.py) at task 2:
+  identifier/outcome rows dropped, sparse flags filled with `'No'`, vehicle
+  numerics median-imputed within `VehicleType`, remaining categorical NAs
+  filled with `'Unknown'`.
+* **Feature engineering.** Added in
+  [`src/modeling.py`](../src/modeling.py)`.engineer_features`:
+  * `VehicleAge = 2015 − RegistrationYear` — depreciation/theft proxy.
+  * `PolicyMonthIndex` — months since the start of the book, captures
+    trend and seasonality without overfitting to a specific calendar month.
+* **Encoding.** `ColumnTransformer` with `SimpleImputer(strategy="median")`
+  on numerics and `OneHotEncoder(handle_unknown="ignore", min_frequency=50)`
+  on categoricals — the `min_frequency` floor collapses long-tail rare
+  levels into an `infrequent_sklearn` bucket, preventing exploding column
+  counts on `make`, `Model`, etc.
+* **Train/test split.** **Time-aware**, not random: train on
+  2013-10 → 2015-04 (586,716 rows), test on 2015-05 → 2015-08 (413,382 rows).
+  Random splits leak through `PolicyID` (1M rows / 7k unique policies → ~140
+  monthly observations per policy) and would artificially inflate every
+  metric.
+
+### 6.3 Model comparison
+
+#### Claim severity (regression, n_train = 1,911 claimants, n_test = 877)
+
+Target is log-transformed (`log1p(TotalClaims)`) before fitting and
+expm1-back at predict time — a standard treatment for the heavy-tailed
+severity distribution surfaced in §2.5.
+
+| Model              | RMSE (R)  | R²       | MAE (R)   |
+|--------------------|----------:|---------:|----------:|
+| **Random Forest**  | **34,038**| **0.237**| **13,817**|
+| XGBoost            |  35,403   |  0.175   |  15,803   |
+| Linear Regression  |  48,489   | −0.548   |  22,404   |
+
+Random Forest wins on every metric. Linear regression's **negative R²**
+on a held-out window is a direct red flag that a linear model cannot fit
+this target — the tree models are doing real work and the choice of a
+non-linear estimator is essential rather than cosmetic.
+
+#### Claim probability (classification, n_train = 586,716, n_test = 413,382)
+
+Positive rate is **0.28 %** — extreme class imbalance. Accuracy is
+not used as a comparator (always-predict-0 hits 99.7 %). We re-weight
+classes (`class_weight="balanced"` / `scale_pos_weight`) and read the
+table on **ROC-AUC**, with precision/recall/F1 alongside for context.
+
+| Model              | Accuracy | Precision | Recall  |   F1     | ROC-AUC |
+|--------------------|---------:|----------:|--------:|---------:|--------:|
+| **Random Forest**  |  0.754   |  0.0079   | 0.928   | 0.0157   | **0.892** |
+| XGBoost            |  0.830   |  0.0092   | 0.740   | 0.0181   | 0.882   |
+| Logistic Regression|  0.440   |  0.0037   | 0.982   | 0.0074   | 0.859   |
+
+Random Forest separates claimants from non-claimants **89 % of the time**
+on the time-held-out test window. Precision is intrinsically low because
+the base rate is 0.28 % and we deliberately weighted toward recall; the
+model is used as a **probability estimator** that feeds the pricing
+formula in §6.5, not as a binary classifier.
+
+### 6.4 Feature interpretation (SHAP)
+
+Top-10 mean |SHAP| values on the test set (best model in each task,
+Random Forest in both cases).
+
+#### Severity drivers
+
+| Rank | Feature                                | Business meaning                                          |
+|-----:|----------------------------------------|------------------------------------------------------------|
+| 1    | `SumInsured`                           | Dominant by ~18× — bigger insured value, bigger claim. |
+| 2    | `CalculatedPremiumPerTerm`             | Existing pricing already encodes severity risk.            |
+| 3    | `PolicyMonthIndex`                     | Severity drifts over time — refresh pricing periodically.  |
+| 4    | `bodytype_B/S` (Bakkie / Sedan)        | Specific body types carry distinct repair-cost profiles.   |
+| 5    | `CustomValueEstimate`                  | Confirms the `SumInsured` signal.                          |
+| 6    | `ExcessSelected_Mobility - Windscreen` | Lower-severity claim regime.                               |
+| 7    | `CoverCategory_Windscreen`             | Same; windscreen-only cover is a distinct, cheaper book.   |
+| 8    | `bodytype_S/D` (Sedan / Double-cab)    | As rank 4.                                                 |
+| 9    | `kilowatts`                            | More-powerful vehicles cost more to repair.                |
+| 10   | `RegistrationYear`                     | Newer vehicles → higher replacement cost.                  |
+
+> *"SHAP analysis reveals that for every R 1m of additional `SumInsured`,
+>  the predicted claim amount rises by ~R 7k (Random Forest, marginal,
+>  evaluated at the median policy). This provides quantitative evidence
+>  that any province- or zip-level rate increase should scale with
+>  `SumInsured` rather than being a flat per-policy uplift — flat
+>  increases would over-penalise low-value cover and under-protect the
+>  high-`SumInsured` tail that drives 70 % of claim cost (§2.5)."*
+
+#### Probability drivers
+
+| Rank | Feature                                                          | Business meaning                                          |
+|-----:|------------------------------------------------------------------|------------------------------------------------------------|
+| 1    | `ExcessSelected_No excess`                                       | No-excess policies claim materially more — the deductible is doing real work. |
+| 2    | `CoverType_Own Damage`                                           | Own-Damage cover carries higher claim probability than third-party. |
+| 3    | `CalculatedPremiumPerTerm`                                       | Existing rating signal is informative for frequency too.  |
+| 4    | `CoverCategory_Own Damage`                                       | Confirms rank 2.                                           |
+| 5    | `CoverCategory_Windscreen`                                       | Windscreen-only cover behaves distinctly (high freq, low sev). |
+| 6    | `ExcessSelected_Mobility - Taxi (R 100k–R 5m)`                   | Taxi cover with low excess is a high-frequency segment.  |
+| 7    | `ExcessSelected_Mobility - Windscreen`                           | Specific excess regimes are predictive.                    |
+| 8    | `CapitalOutstanding`                                             | Open finance balance → tighter cash-flow → higher claim propensity. |
+| 9    | `CoverType_Income Protector`                                     | Distinct claim behaviour.                                 |
+| 10   | `CoverGroup_Income Protector`                                    | Confirms rank 9.                                          |
+
+> *"Re-pricing the **no-excess product** is the single largest probability
+>  lever — either by mandating a minimum excess or by routing no-excess
+>  premiums through a per-policy probability multiplier (~+25–35 %
+>  expected-loss adjustment, conditional on the SHAP-implied lift)."*
+
+Notably, **Province and PostalCode are *not* in the top-10** of either
+model. This does not contradict task 3: province/zip effects on risk are
+real and significant, but their predictive signal is largely mediated
+through the cover-structure variables above. The pricing implication is
+that **structural product changes (excess minima, cover repackaging) will
+move the loss ratio more than purely geographic rating tables**.
+
+### 6.5 Premium recommendation
+
+The pricing layer is implemented in
+[`src/modeling.py`](../src/modeling.py)`.expected_premium(p_claim, severity_pred, expense_loading=0.15, profit_margin=0.10)`,
+combining the two model outputs into a per-policy premium.
+
+The notebook produces a `RecommendedPremium` column on the test set that
+underwriting can join back onto the book to compare against
+`CalculatedPremiumPerTerm` and prioritise re-quote candidates. The
+direction of the recommended adjustments aligns with task 3:
+
+* **Gauteng / KZN policies with high `SumInsured` and no-excess cover**
+  show the largest gap between `RecommendedPremium` and
+  `CalculatedPremiumPerTerm` — these are the priority repricing targets.
+* **Western Cape low-`SumInsured`, high-excess policies** sit at or below
+  current rates — potential growth targets without additional risk.
+
+### 6.6 Deliverables
+
+* [`src/modeling.py`](../src/modeling.py) — `engineer_features`,
+  `build_preprocessor`, `train_test_split_by_time`, `fit_severity_models`,
+  `fit_classification_models`, `shap_top_features`, `expected_premium`.
+* [`notebooks/03_modeling.ipynb`](../notebooks/03_modeling.ipynb) —
+  end-to-end orchestration with model comparison tables, SHAP plots, and
+  the pricing example.
+* This report's §6 — modelling write-up, comparison tables, feature
+  interpretation, and pricing actions.
 
 — end of report —

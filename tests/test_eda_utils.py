@@ -14,6 +14,12 @@ from src.hypothesis_tests import (
     equivalence_check,
     margin_test,
 )
+from src.modeling import (
+    engineer_features,
+    expected_premium,
+    select_feature_columns,
+    train_test_split_by_time,
+)
 
 
 @pytest.fixture
@@ -99,3 +105,30 @@ def test_build_results_table_columns(toy_df: pd.DataFrame) -> None:
     ])
     assert {"name", "pvalue", "decision"}.issubset(table.columns)
     assert table["decision"].isin({"Reject H0", "Fail to reject H0"}).all()
+
+
+def test_engineer_features_adds_vehicle_age(toy_df: pd.DataFrame) -> None:
+    df = toy_df.assign(RegistrationYear=[2010, 2012, 2015, 2008, 2014, 2016])
+    out = engineer_features(df, reference_year=2015)
+    assert "VehicleAge" in out.columns
+    assert "PolicyMonthIndex" in out.columns
+    # 2016 clipped at 0 (cannot be negative)
+    assert out["VehicleAge"].min() >= 0
+
+
+def test_time_split_holdout_takes_latest_months(toy_df: pd.DataFrame) -> None:
+    train, test = train_test_split_by_time(toy_df, holdout_frac=0.5)
+    assert len(train) + len(test) == len(toy_df)
+    # the test set should contain only the later half of months
+    if len(test) > 0 and len(train) > 0:
+        assert test["TransactionMonth"].min() >= train["TransactionMonth"].max()
+
+
+def test_expected_premium_applies_loadings() -> None:
+    import numpy as np
+    p = np.array([0.01, 0.05])
+    sev = np.array([20_000.0, 30_000.0])
+    out = expected_premium(p, sev, expense_loading=0.15, profit_margin=0.10)
+    # Expected = p * sev * 1.25
+    assert out[0] == pytest.approx(0.01 * 20_000 * 1.25)
+    assert out[1] == pytest.approx(0.05 * 30_000 * 1.25)
