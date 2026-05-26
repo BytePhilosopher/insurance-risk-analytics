@@ -2,8 +2,8 @@
 
 **Author:** Yostina Abera
 **Email:** bet30539@gmail.com
-**Branch:** `task-2`
-**Date:** 2026-05-24
+**Branches covered:** `task-2`, `task-3`
+**Date:** 2026-05-26
 
 ---
 
@@ -344,5 +344,100 @@ makes the analysis auditable.
 |--------|-----------|--------------------------------------------------------|
 | 3      | `task-3`  | Two-proportion and Welch tests for the segments above |
 | 4      | `task-4`  | Tweedie GLM + gradient-boosted model on the cleaned dataset, with time-based holdout |
+
+---
+
+## 5. Task 3 — A/B Hypothesis Testing
+
+### 5.1 Methodology
+
+For each hypothesis we pick the appropriate KPI, segment the data into a
+control group **A** and a test group **B**, and apply the test that matches
+the KPI's type:
+
+| KPI                | Type        | Test                                          |
+|--------------------|-------------|-----------------------------------------------|
+| Claim frequency    | Proportion  | Two-proportion z-test (pairwise) + Pearson chi-squared (omnibus, >2 levels) |
+| Claim severity     | Mean (R)    | Welch t-test on `TotalClaims` where `HasClaim == 1` |
+| Margin             | Mean (R)    | Welch t-test on `TotalPremium − TotalClaims` |
+
+All tests are implemented in [`src/hypothesis_tests.py`](../src/hypothesis_tests.py)
+as small, composable functions returning a `TestResult` dataclass.
+[`notebooks/02_hypothesis_testing.ipynb`](../notebooks/02_hypothesis_testing.ipynb)
+calls them end-to-end and renders the results table. Threshold: **α = 0.05**.
+
+**Group equivalence before A/B.** For features with more than two levels
+(Province, PostalCode), the chosen A/B groups should look the same on
+*other* attributes so that any KPI gap is attributable to the feature under
+test. The helper `equivalence_check()` runs a per-covariate Welch t-test
+(numeric) or chi-squared (categorical) for that purpose. **Honest caveat:**
+at 1M rows, the equivalence test has near-infinite power — every covariate
+is technically imbalanced (p < 0.05) even when the magnitudes are trivial.
+Strict balance is unattainable on this dataset; we therefore (a) pick pairs
+whose covariate distributions are *closest* (highest minimum p-value, via
+`pick_balanced_zip_pair`) and (b) report the imbalance in the notebook
+rather than concealing it.
+
+### 5.2 Results
+
+| # | Hypothesis (H₀)                                       | KPI               | Test                       | A vs B                              |   nₐ   |   n_b  | metric A | metric B |  p-value  | Decision               |
+|---|-------------------------------------------------------|-------------------|----------------------------|-------------------------------------|-------:|-------:|---------:|---------:|----------:|------------------------|
+| 1 | No risk diff across **provinces** (omnibus)           | Claim frequency   | Pearson chi-squared (dof 8)| 9 provinces                         |1,000,098|  —   |    —     |    —     | 5.93×10⁻¹⁹ | **Reject H₀**          |
+| 1 | No risk diff: **Gauteng vs Western Cape**             | Claim frequency   | Two-proportion z            | Gauteng vs Western Cape             | 393,865| 170,796| 0.336 % | 0.217 %  | 5.66×10⁻¹⁴ | **Reject H₀**          |
+| 1 | No risk diff: **Gauteng vs Western Cape**             | Claim severity    | Welch t-test                | Gauteng vs Western Cape             |  1,322 |    370 | R 22,244 | R 28,096 | 0.031      | **Reject H₀**          |
+| 2 | No risk diff across **zip codes** (omnibus)           | Claim frequency   | Pearson chi-squared (dof 887)| 888 postal codes                  |1,000,098|  —   |    —     |    —     | 3.15×10⁻³⁰ | **Reject H₀**          |
+| 2 | No risk diff: **PostalCode 1863 vs 1724** (Gauteng)   | Claim frequency   | Two-proportion z            | 1863 vs 1724                        |   8,655|  10,107| 0.508 % | 0.247 %  | 0.0032     | **Reject H₀**          |
+| 2 | No risk diff: **PostalCode 1863 vs 1724**             | Claim severity    | Welch t-test                | 1863 vs 1724                        |     44 |     25 | R 30,916 | R 22,034 | 0.292      | Fail to reject H₀      |
+| 3 | No **margin** diff: **PostalCode 1863 vs 1724**       | Margin (R / row)  | Welch t-test                | 1863 vs 1724                        |   8,655|  10,107| −R 100.57| −R 10.91 | 0.048      | **Reject H₀**          |
+| 4 | No risk diff: **Male vs Female**                      | Claim frequency   | Two-proportion z            | Male vs Female                      |  42,817|   6,755| 0.220 % | 0.207 %  | 0.840      | Fail to reject H₀      |
+| 4 | No risk diff: **Male vs Female**                      | Claim severity    | Welch t-test                | Male vs Female                      |     94 |     14 | R 14,859 | R 17,875 | 0.568      | Fail to reject H₀      |
+| 4 | No risk diff: **Male vs Female**                      | Margin (R / row)  | Welch t-test                | Male vs Female                      |  42,817|   6,755| R 4.28   | R 8.03   | 0.802      | Fail to reject H₀      |
+
+### 5.3 Business interpretation
+
+**H1 — Provinces (reject H₀).**
+*"We reject H₀ for provinces (p ≈ 6×10⁻¹⁴ on frequency).* Gauteng's claim
+frequency is **0.336 %**, ~55 % higher than Western Cape's **0.217 %**.
+Severity moves the other way — Western Cape's mean claim is **R 28,096**
+versus Gauteng's **R 22,244** (p ≈ 0.03). At Gauteng's volume (393 k rows,
+40 % of premium) the frequency lift dominates the expected-loss equation.
+**Recommendation:** apply a **frequency-loaded base-rate uplift on Gauteng**
+(directionally ~+10–15 % on the underlying loss-cost component), and on
+Western Cape **leave the base rate alone but tighten the per-claim deductible**
+to absorb the heavier individual losses.
+
+**H2 — Zip codes (reject H₀).**
+Across all 888 postal codes the omnibus chi-squared rejects equality
+(p ≈ 3×10⁻³⁰). Holding province fixed, two high-volume Gauteng postal
+codes (1863 vs 1724) differ on frequency by **2× (0.508 % vs 0.247 %, p ≈
+0.003)**. Severity at this granularity is too thin to read. **Recommendation:**
+introduce a **postal-code-level risk multiplier on top of the province
+base rate**. A single province-wide rate masks 2× geographic dispersion
+that is currently absorbed by the loss line.
+
+**H3 — Zip-code margin (reject H₀).**
+The two postal codes above also have materially different margins per row:
+**−R 100.57 vs −R 10.91 (p ≈ 0.048)** — both unprofitable, but 1863 is ~9×
+worse per policy. **Recommendation:** the postal-code multiplier from H2
+must be **applied to premium, not absorbed in expected loss alone** —
+otherwise the more granular pricing leaves the worst zip codes structurally
+loss-making.
+
+**H4 — Gender (fail to reject H₀).**
+No statistically significant difference between declared Male and Female
+policyholders on frequency (p ≈ 0.84), severity (p ≈ 0.57), or margin
+(p ≈ 0.80). **Recommendation: do not price on gender** for this book. The
+more important question — flagged in §2.3 of this report — is whether the
+94 % `Not specified` segment differs systematically from declared genders;
+that *missingness* pattern, not gender itself, carries the signal.
+
+### 5.4 Deliverables
+
+* [`src/hypothesis_tests.py`](../src/hypothesis_tests.py) — reusable
+  `claim_frequency_test`, `claim_severity_test`, `margin_test`,
+  `chi_squared_test`, `equivalence_check`, `pick_balanced_zip_pair`,
+  `build_results_table`.
+* [`notebooks/02_hypothesis_testing.ipynb`](../notebooks/02_hypothesis_testing.ipynb) — runs each test end-to-end.
+* [`tests/test_eda_utils.py`](../tests/test_eda_utils.py) — 9 unit tests covering every public helper.
 
 — end of report —
